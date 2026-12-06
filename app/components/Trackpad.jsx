@@ -171,13 +171,13 @@ export function Trackpad({ send, onHaptic, sensitivity = 1.0, scrollSensitivity 
     }
 
     scrollAccumulatorRef.current += dy * scrollSensitivity;
-    const SCROLL_CHUNK_PX = 10;
+    const SCROLL_CHUNK_PX = 18;
 
     if (Math.abs(scrollAccumulatorRef.current) >= SCROLL_CHUNK_PX) {
       const steps = Math.trunc(scrollAccumulatorRef.current / SCROLL_CHUNK_PX);
       scrollAccumulatorRef.current -= steps * SCROLL_CHUNK_PX;
 
-      send({ type: 'mouse_scroll', dy: steps * 40 });
+      send({ type: 'mouse_scroll', dy: steps });
       setScrollText(steps > 0 ? 'Scroll Down ↓' : 'Scroll Up ↑');
       if (onHaptic) onHaptic(8);
     }
@@ -194,7 +194,7 @@ export function Trackpad({ send, onHaptic, sensitivity = 1.0, scrollSensitivity 
   };
 
   const startContinuousScroll = (direction) => {
-    const step = direction === 'down' ? 40 : -40;
+    const step = direction === 'down' ? 2 : -2;
     send({ type: 'mouse_scroll', dy: step });
     setScrollText(direction === 'down' ? 'Scroll Down ↓' : 'Scroll Up ↑');
     if (onHaptic) onHaptic(15);
@@ -453,6 +453,23 @@ export function Trackpad({ send, onHaptic, sensitivity = 1.0, scrollSensitivity 
           style={{ flex: 1, height: '100%', borderRadius: 0, borderRight: '1px solid var(--border-glass)' }}
         >
           Left Click
+        </Button>
+        <Button
+          onClick={() => send({ type: 'mouse_click', button: 'middle' })}
+          onHaptic={onHaptic}
+          hapticPattern={25}
+          variant="ghost"
+          style={{
+            flex: 0.65,
+            height: '100%',
+            borderRadius: 0,
+            borderRight: '1px solid var(--border-glass)',
+            fontSize: '12px',
+            color: 'var(--text-secondary)'
+          }}
+          title="Middle Click"
+        >
+          Middle
         </Button>
         <Button
           onClick={() => send({ type: 'mouse_click', button: 'right' })}

@@ -215,12 +215,12 @@ export function DrawerMenu({
                     value={relayVolume}
                     onChange={setRelayVolume}
                     min={0}
-                    max={500}
+                    max={800}
                     step={5}
                     unit="%"
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '2px' }}>
-                    {[100, 200, 500].map((val) => (
+                    {[100, 250, 500, 800].map((val) => (
                       <button
                         key={val}
                         onClick={() => {

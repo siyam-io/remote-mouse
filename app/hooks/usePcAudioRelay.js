@@ -21,9 +21,9 @@ export function usePcAudioRelay({ send, registerListener, onHaptic, connected })
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
 
-  // Adjust volume / preamp boost dynamically
+  // Adjust volume / preamp boost dynamically (0% - 800%)
   const setVolume = useCallback((val) => {
-    const clamped = Math.max(0, Math.min(600, Math.round(val)));
+    const clamped = Math.max(0, Math.min(800, Math.round(val)));
     setVolumeState(clamped);
     volumeRef.current = clamped;
 
@@ -80,13 +80,35 @@ export function usePcAudioRelay({ send, registerListener, onHaptic, connected })
       }
 
       if (!gainNodeRef.current) {
-        const gainNode = audioCtxRef.current.createGain();
+        const ctx = audioCtxRef.current;
+        const gainNode = ctx.createGain();
         gainNode.gain.value = volumeRef.current === 0 ? 0 : 1;
         gainNodeRef.current = gainNode;
 
-        // Connect directly to destination without any restrictive compressor
-        // that suppresses or squashes preamp volume boost!
-        gainNode.connect(audioCtxRef.current.destination);
+        // Clarity EQ Chain for phone speakers:
+        // 1. High-pass at 85Hz removes low-end rumble/mud that wastes speaker headroom
+        const highPass = ctx.createBiquadFilter();
+        highPass.type = 'highpass';
+        highPass.frequency.setValueAtTime(85, ctx.currentTime);
+        highPass.Q.setValueAtTime(0.7, ctx.currentTime);
+
+        // 2. Vocal & dialogue presence boost (+3.5 dB around 2.8 kHz)
+        const presence = ctx.createBiquadFilter();
+        presence.type = 'peaking';
+        presence.frequency.setValueAtTime(2800, ctx.currentTime);
+        presence.Q.setValueAtTime(1.0, ctx.currentTime);
+        presence.gain.setValueAtTime(3.5, ctx.currentTime);
+
+        // 3. Crisp air shelf (+2.0 dB above 7.5 kHz)
+        const airShelf = ctx.createBiquadFilter();
+        airShelf.type = 'highshelf';
+        airShelf.frequency.setValueAtTime(7500, ctx.currentTime);
+        airShelf.gain.setValueAtTime(2.0, ctx.currentTime);
+
+        gainNode.connect(highPass);
+        highPass.connect(presence);
+        presence.connect(airShelf);
+        airShelf.connect(ctx.destination);
       }
 
       // Mobile sleep prevention: start an inaudible continuous keep-alive oscillator
@@ -189,14 +211,19 @@ export function usePcAudioRelay({ send, registerListener, onHaptic, connected })
         floatData[i] = (int16[i] / 32768.0) * mult;
       }
     } else {
-      // PREAMP VOLUME BOOSTER (100% - 600%):
-      // Uses Hyperbolic Tangent (tanh) analog tape soft-saturation curve:
-      // 1. Amplifies quiet dialogue and audio by full multiplier (up to 5x-6x louder!)
-      // 2. Smoothly curves loud peaks as they approach 1.0 without harsh digital clipping or crackle
-      // 3. Audio stays crystal clear while being MASSIVELY louder on phone speakers!
+      // CLEAN PREAMP VOLUME BOOSTER (100% - 800%):
+      // Piecewise-linear + soft-knee limiter:
+      // - Up to 0.75 amplitude: 100% pure linear gain (zero harmonic distortion!)
+      // - Above 0.75: smooth asymptotic curve toward 0.98 (prevents speaker crackle/clipping)
       for (let i = 0; i < int16.length; i++) {
         const x = (int16[i] / 32768.0) * mult;
-        floatData[i] = Math.tanh(x);
+        const ax = x < 0 ? -x : x;
+        if (ax <= 0.75) {
+          floatData[i] = x;
+        } else {
+          const limited = 0.75 + 0.23 * Math.tanh((ax - 0.75) / 0.23);
+          floatData[i] = x < 0 ? -limited : limited;
+        }
       }
     }
 

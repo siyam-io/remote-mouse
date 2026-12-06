@@ -13,7 +13,7 @@ export function AudioBanner({
 }) {
   if (!isStreaming) return null;
 
-  const presets = [100, 200, 350, 500];
+  const presets = [100, 250, 500, 800];
 
   return (
     <div
@@ -121,7 +121,7 @@ export function AudioBanner({
         <input
           type="range"
           min="0"
-          max="500"
+          max="800"
           step="5"
           value={volume}
           onChange={(e) => setVolume(Number(e.target.value))}

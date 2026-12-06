@@ -60,12 +60,19 @@ export function AudioHubOverlay({
     micGainRef.current = micGain;
   }, [micGain]);
 
+  const softLimitSample = (x) => {
+    const ax = x < 0 ? -x : x;
+    if (ax <= 0.75) return x;
+    const limited = 0.75 + 0.23 * Math.tanh((ax - 0.75) / 0.23);
+    return x < 0 ? -limited : limited;
+  };
+
   const downsampleTo16k = useCallback((channelData, sourceSampleRate) => {
     const boost = micGainRef.current;
     if (sourceSampleRate === 16000) {
       const pcm16 = new Int16Array(channelData.length);
       for (let i = 0; i < channelData.length; i++) {
-        const s = Math.max(-1, Math.min(1, channelData[i] * boost));
+        const s = softLimitSample(channelData[i] * boost);
         pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
       }
       return pcm16;
@@ -84,7 +91,7 @@ export function AudioHubOverlay({
         count++;
       }
       const sample = count > 0 ? (accum / count) * boost : 0;
-      const s = Math.max(-1, Math.min(1, sample));
+      const s = softLimitSample(sample);
       result[offsetResult] = s < 0 ? s * 0x8000 : s * 0x7FFF;
       offsetResult++;
       offsetBuffer = nextOffsetBuffer;
@@ -139,6 +146,18 @@ export function AudioHubOverlay({
 
       const source = audioCtx.createMediaStreamSource(stream);
       micSourceRef.current = source;
+
+      // Voice Clarity EQ for mic: remove low-end rumble & boost vocal presence
+      const highPass = audioCtx.createBiquadFilter();
+      highPass.type = 'highpass';
+      highPass.frequency.setValueAtTime(85, audioCtx.currentTime);
+
+      const vocalPresence = audioCtx.createBiquadFilter();
+      vocalPresence.type = 'peaking';
+      vocalPresence.frequency.setValueAtTime(2800, audioCtx.currentTime);
+      vocalPresence.Q.setValueAtTime(1.0, audioCtx.currentTime);
+      vocalPresence.gain.setValueAtTime(3.0, audioCtx.currentTime);
+
       const processor = audioCtx.createScriptProcessor(2048, 1, 1);
       micProcessorRef.current = processor;
 
@@ -163,7 +182,9 @@ export function AudioHubOverlay({
         sendRaw(pcm16.buffer);
       };
 
-      source.connect(processor);
+      source.connect(highPass);
+      highPass.connect(vocalPresence);
+      vocalPresence.connect(processor);
       processor.connect(audioCtx.destination);
 
       setIsSendingAudio(true);
@@ -240,11 +261,12 @@ export function AudioHubOverlay({
               <Zap size={15} color="var(--accent-cyan)" />
               <Text variant="caption" color="primary">Mic Boost Gain:</Text>
             </div>
-            <div style={{ display: 'flex', gap: '6px' }}>
+            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
               {[
-                { val: 1.0, label: '1.0x Norm' },
-                { val: 1.5, label: '1.5x Studio' },
-                { val: 2.2, label: '2.2x High' }
+                { val: 1.0, label: '1.0x' },
+                { val: 1.8, label: '1.8x' },
+                { val: 2.8, label: '2.8x' },
+                { val: 4.0, label: '4.0x Max' }
               ].map((item) => (
                 <button
                   key={item.val}
@@ -344,17 +366,18 @@ export function AudioHubOverlay({
               value={relayVolume}
               onChange={setRelayVolume}
               min={0}
-              max={500}
+              max={800}
               step={5}
               unit="%"
             />
 
             {/* Quick Volume Preset Pills */}
-            <div style={{ display: 'flex', gap: '6px', marginTop: '10px', justifyContent: 'flex-end' }}>
+            <div style={{ display: 'flex', gap: '6px', marginTop: '10px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               {[
-                { val: 100, label: '100% Norm' },
-                { val: 200, label: '200% Boost ⚡' },
-                { val: 500, label: '500% Max 🔥' }
+                { val: 100, label: '100%' },
+                { val: 250, label: '250% ⚡' },
+                { val: 500, label: '500% 🚀' },
+                { val: 800, label: '800% 🔥' }
               ].map((preset) => (
                 <button
                   key={preset.val}
