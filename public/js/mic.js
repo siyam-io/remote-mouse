@@ -27,6 +27,8 @@
     let mediaStream = null;
     let scriptProcessor = null;
     let audioSource = null;
+    let woMicWantActive = false;
+    let woMicKeepAliveTimer = null;
 
     // Dictation State
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -88,6 +90,9 @@
       }
 
       try {
+        woMicWantActive = true;
+        cleanupWoMicResources();
+
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
@@ -99,8 +104,26 @@
         });
 
         mediaStream = stream;
+        stream.getTracks().forEach((track) => {
+          track.onended = () => {
+            if (woMicWantActive && currentMode === 'womic') {
+              setTimeout(() => {
+                if (woMicWantActive && currentMode === 'womic') startWoMic();
+              }, 600);
+            }
+          };
+        });
+
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         audioContext = new AudioCtx({ sampleRate: 16000 });
+        if (audioContext.state === 'suspended') {
+          try { await audioContext.resume(); } catch (_) {}
+        }
+        audioContext.onstatechange = () => {
+          if (woMicWantActive && audioContext && audioContext.state === 'suspended') {
+            audioContext.resume().catch(() => {});
+          }
+        };
         audioSource = audioContext.createMediaStreamSource(stream);
 
         // Downsample audio buffer to exact 16000 Hz 16-bit PCM Mono with 1.4x gain boost
@@ -175,6 +198,20 @@
         audioSource.connect(scriptProcessor);
         scriptProcessor.connect(audioContext.destination);
 
+        if (woMicKeepAliveTimer) clearInterval(woMicKeepAliveTimer);
+        woMicKeepAliveTimer = setInterval(() => {
+          if (!woMicWantActive) return;
+          if (audioContext && audioContext.state === 'suspended') {
+            audioContext.resume().catch(() => {});
+          }
+          if (mediaStream) {
+            const tracks = mediaStream.getAudioTracks();
+            if (tracks.length === 0 || tracks.every((t) => t.readyState === 'ended')) {
+              startWoMic();
+            }
+          }
+        }, 3000);
+
         setRecordingUI(true);
         window.AppState.haptic(30);
       } catch (err) {
@@ -190,7 +227,7 @@
       }
     }
 
-    function stopWoMic() {
+    function cleanupWoMicResources() {
       if (scriptProcessor) {
         try { scriptProcessor.disconnect(); } catch (_) {}
         scriptProcessor = null;
@@ -200,15 +237,28 @@
         audioSource = null;
       }
       if (audioContext) {
+        try { audioContext.onstatechange = null; } catch (_) {}
         try { audioContext.close(); } catch (_) {}
         audioContext = null;
       }
       if (mediaStream) {
         try {
-          mediaStream.getTracks().forEach((track) => track.stop());
+          mediaStream.getTracks().forEach((track) => {
+            track.onended = null;
+            track.stop();
+          });
         } catch (_) {}
         mediaStream = null;
       }
+    }
+
+    function stopWoMic() {
+      woMicWantActive = false;
+      if (woMicKeepAliveTimer) {
+        clearInterval(woMicKeepAliveTimer);
+        woMicKeepAliveTimer = null;
+      }
+      cleanupWoMicResources();
       setRecordingUI(false);
       window.AppState.haptic(20);
     }

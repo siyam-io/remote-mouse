@@ -83,12 +83,14 @@ namespace RemoteMouse {
             public IntPtr reserved;
         }
 
-        public delegate void WaveCallback(IntPtr hWaveOut, int uMsg, IntPtr dwUser, IntPtr lpWaveHdr, IntPtr dwParam);
-        const int CALLBACK_FUNCTION = 0x00030000;
-        const int MM_WOM_DONE = 0x3BD;
+        const int CALLBACK_EVENT = 0x00050000;
+        const uint WHDR_DONE = 0x00000001;
+        const int MMSYSERR_NOERROR = 0;
+        const int MAX_QUEUED_BUFFERS = 64; // Backpressure cap (~8s at 128ms chunks)
+        const int STALL_RESET_MS = 2500;   // Auto-reopen waveOut if buffers stop draining
 
         [DllImport("winmm.dll")]
-        public static extern int waveOutOpen(out IntPtr hWaveOut, int uDeviceID, ref WAVEFORMATEX lpFormat, WaveCallback dwCallback, IntPtr dwInstance, int dwFlags);
+        public static extern int waveOutOpen(out IntPtr hWaveOut, int uDeviceID, ref WAVEFORMATEX lpFormat, IntPtr dwCallback, IntPtr dwInstance, int dwFlags);
 
         [DllImport("winmm.dll", SetLastError = true)]
         public static extern uint waveOutGetNumDevs();
@@ -147,29 +149,28 @@ namespace RemoteMouse {
         public static extern int waveOutWrite(IntPtr hWaveOut, IntPtr lpWaveHdr, int uSize);
 
         [DllImport("winmm.dll")]
+        public static extern int waveOutReset(IntPtr hWaveOut);
+
+        [DllImport("winmm.dll")]
         public static extern int waveOutClose(IntPtr hWaveOut);
 
+        // Thread-safe queue architecture (zero WinMM calls inside callbacks to prevent deadlocks)
+        static readonly object _lock = new object();
+        static readonly System.Collections.Generic.Queue<byte[]> _incoming = new System.Collections.Generic.Queue<byte[]>();
+        static readonly System.Collections.Generic.List<IntPtr> _inFlight = new System.Collections.Generic.List<IntPtr>();
+        static AutoResetEvent _waveEvent;
+        static AutoResetEvent _signalEvent;
         static IntPtr _hWaveOut;
-        static WaveCallback _callback;
         static UdpClient _udp;
         static Thread _listenerThread;
-        static bool _running;
+        static Thread _workerThread;
+        static volatile bool _running;
+        static DateTime _lastDrainTime = DateTime.UtcNow;
+        static int _consecutiveErrors = 0;
+        static readonly int _hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
 
-        static void OnWaveOut(IntPtr hWaveOut, int uMsg, IntPtr dwUser, IntPtr lpWaveHdr, IntPtr dwParam) {
-            if (uMsg == MM_WOM_DONE && lpWaveHdr != IntPtr.Zero) {
-                try {
-                    WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(lpWaveHdr, typeof(WAVEHDR));
-                    waveOutUnprepareHeader(hWaveOut, lpWaveHdr, Marshal.SizeOf(typeof(WAVEHDR)));
-                    if (hdr.lpData != IntPtr.Zero) {
-                        Marshal.FreeHGlobal(hdr.lpData);
-                    }
-                    Marshal.FreeHGlobal(lpWaveHdr);
-                } catch {}
-            }
-        }
-
-        public static void Start(int port = 48100) {
-            if (_running) return;
+        static bool OpenWaveOut() {
+            CloseWaveOut();
             try {
                 WAVEFORMATEX fmt = new WAVEFORMATEX {
                     wFormatTag = 1, // PCM
@@ -181,15 +182,164 @@ namespace RemoteMouse {
                     cbSize = 0
                 };
 
-                _callback = new WaveCallback(OnWaveOut);
+                if (_waveEvent == null) _waveEvent = new AutoResetEvent(false);
                 int targetDev = FindVirtualAudioOutputDevice();
-                int res = waveOutOpen(out _hWaveOut, targetDev, ref fmt, _callback, IntPtr.Zero, CALLBACK_FUNCTION);
-                if (res != 0 && targetDev != -1) {
-                    res = waveOutOpen(out _hWaveOut, -1, ref fmt, _callback, IntPtr.Zero, CALLBACK_FUNCTION);
+                int res = waveOutOpen(out _hWaveOut, targetDev, ref fmt, _waveEvent.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT);
+                if (res != MMSYSERR_NOERROR && targetDev != -1) {
+                    res = waveOutOpen(out _hWaveOut, -1, ref fmt, _waveEvent.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT);
                 }
-                if (res != 0) return;
+                if (res != MMSYSERR_NOERROR) {
+                    _hWaveOut = IntPtr.Zero;
+                    return false;
+                }
+                _lastDrainTime = DateTime.UtcNow;
+                _consecutiveErrors = 0;
+                return true;
+            } catch {
+                _hWaveOut = IntPtr.Zero;
+                return false;
+            }
+        }
 
+        static void FreeHeader(IntPtr pHdr, bool unprepare) {
+            if (pHdr == IntPtr.Zero) return;
+            try {
+                WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(pHdr, typeof(WAVEHDR));
+                if (unprepare && _hWaveOut != IntPtr.Zero) {
+                    try { waveOutUnprepareHeader(_hWaveOut, pHdr, _hdrSize); } catch {}
+                }
+                if (hdr.lpData != IntPtr.Zero) {
+                    try { Marshal.FreeHGlobal(hdr.lpData); } catch {}
+                }
+            } catch {}
+            try { Marshal.FreeHGlobal(pHdr); } catch {}
+        }
+
+        static void ReclaimCompletedHeaders(bool forceAll) {
+            if (_inFlight.Count == 0) return;
+            for (int i = _inFlight.Count - 1; i >= 0; i--) {
+                IntPtr pHdr = _inFlight[i];
+                bool done = forceAll;
+                if (!done) {
+                    try {
+                        WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(pHdr, typeof(WAVEHDR));
+                        done = (hdr.dwFlags & WHDR_DONE) != 0;
+                    } catch {
+                        done = true;
+                    }
+                }
+                if (done) {
+                    FreeHeader(pHdr, true);
+                    _inFlight.RemoveAt(i);
+                    _lastDrainTime = DateTime.UtcNow;
+                }
+            }
+        }
+
+        static void CloseWaveOut() {
+            if (_hWaveOut != IntPtr.Zero) {
+                try { waveOutReset(_hWaveOut); } catch {}
+            }
+            ReclaimCompletedHeaders(true);
+            if (_hWaveOut != IntPtr.Zero) {
+                try { waveOutClose(_hWaveOut); } catch {}
+                _hWaveOut = IntPtr.Zero;
+            }
+        }
+
+        static void WorkerLoop() {
+            WaitHandle[] waits = new WaitHandle[] { _signalEvent, _waveEvent };
+            while (_running) {
+                try {
+                    // Wait until new PCM arrives, a buffer finishes playing, or 250ms housekeeping tick
+                    WaitHandle.WaitAny(waits, 250);
+
+                    // 1. Always reclaim finished buffers on this single thread (completely deadlock-free)
+                    ReclaimCompletedHeaders(false);
+
+                    // 2. Auto-recovery: if buffers have been stuck in flight without draining for > STALL_RESET_MS, reopen waveOut
+                    if (_inFlight.Count > 0 && (DateTime.UtcNow - _lastDrainTime).TotalMilliseconds > STALL_RESET_MS) {
+                        OpenWaveOut();
+                    }
+
+                    // 3. Drain incoming PCM queue into waveOut
+                    while (_running) {
+                        byte[] chunk = null;
+                        lock (_lock) {
+                            if (_incoming.Count > 0) chunk = _incoming.Dequeue();
+                        }
+                        if (chunk == null) break;
+
+                        if (_hWaveOut == IntPtr.Zero) {
+                            if (!OpenWaveOut()) {
+                                Thread.Sleep(50);
+                                break;
+                            }
+                        }
+
+                        // Reclaim before enqueuing if nearing cap
+                        if (_inFlight.Count >= MAX_QUEUED_BUFFERS) {
+                            ReclaimCompletedHeaders(false);
+                            if (_inFlight.Count >= MAX_QUEUED_BUFFERS) {
+                                // Drop oldest stall by resetting device cleanly
+                                OpenWaveOut();
+                                if (_hWaveOut == IntPtr.Zero) break;
+                            }
+                        }
+
+                        IntPtr pData = Marshal.AllocHGlobal(chunk.Length);
+                        Marshal.Copy(chunk, 0, pData, chunk.Length);
+
+                        WAVEHDR hdr = new WAVEHDR {
+                            lpData = pData,
+                            dwBufferLength = (uint)chunk.Length,
+                            dwFlags = 0
+                        };
+
+                        IntPtr pHdr = Marshal.AllocHGlobal(_hdrSize);
+                        Marshal.StructureToPtr(hdr, pHdr, false);
+
+                        int pRes = waveOutPrepareHeader(_hWaveOut, pHdr, _hdrSize);
+                        if (pRes == MMSYSERR_NOERROR) {
+                            int wRes = waveOutWrite(_hWaveOut, pHdr, _hdrSize);
+                            if (wRes == MMSYSERR_NOERROR) {
+                                _inFlight.Add(pHdr);
+                                _consecutiveErrors = 0;
+                            } else {
+                                FreeHeader(pHdr, true);
+                                _consecutiveErrors++;
+                                if (_consecutiveErrors >= 3) {
+                                    OpenWaveOut();
+                                }
+                            }
+                        } else {
+                            Marshal.FreeHGlobal(pData);
+                            Marshal.FreeHGlobal(pHdr);
+                            _consecutiveErrors++;
+                            if (_consecutiveErrors >= 3) {
+                                OpenWaveOut();
+                            }
+                        }
+                    }
+                } catch {
+                    try { OpenWaveOut(); } catch {}
+                    Thread.Sleep(50);
+                }
+            }
+            CloseWaveOut();
+        }
+
+        public static void Start(int port = 48100) {
+            if (_running) return;
+            try {
+                _waveEvent = new AutoResetEvent(false);
+                _signalEvent = new AutoResetEvent(false);
                 _running = true;
+
+                OpenWaveOut();
+
+                _workerThread = new Thread(WorkerLoop) { IsBackground = true, Name = "LiveAudioReceiverWorker" };
+                _workerThread.Start();
 
                 // Optional UDP fallback listener
                 try {
@@ -211,34 +361,25 @@ namespace RemoteMouse {
         }
 
         public static void PlayPcm(byte[] data) {
-            if (!_running || _hWaveOut == IntPtr.Zero || data == null || data.Length == 0) return;
-            try {
-                IntPtr pData = Marshal.AllocHGlobal(data.Length);
-                Marshal.Copy(data, 0, pData, data.Length);
-
-                WAVEHDR hdr = new WAVEHDR {
-                    lpData = pData,
-                    dwBufferLength = (uint)data.Length,
-                    dwFlags = 0
-                };
-
-                IntPtr pHdr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WAVEHDR)));
-                Marshal.StructureToPtr(hdr, pHdr, false);
-
-                int pRes = waveOutPrepareHeader(_hWaveOut, pHdr, Marshal.SizeOf(typeof(WAVEHDR)));
-                if (pRes == 0) {
-                    waveOutWrite(_hWaveOut, pHdr, Marshal.SizeOf(typeof(WAVEHDR)));
-                } else {
-                    Marshal.FreeHGlobal(pData);
-                    Marshal.FreeHGlobal(pHdr);
+            if (!_running || data == null || data.Length == 0) return;
+            lock (_lock) {
+                // Keep queue bounded so latency never balloons after a pause
+                if (_incoming.Count >= MAX_QUEUED_BUFFERS) {
+                    _incoming.Dequeue();
                 }
-            } catch {}
+                _incoming.Enqueue(data);
+            }
+            try { _signalEvent.Set(); } catch {}
         }
 
         public static void Stop() {
             _running = false;
             try { if (_udp != null) _udp.Close(); } catch {}
-            try { if (_hWaveOut != IntPtr.Zero) waveOutClose(_hWaveOut); } catch {}
+            try { if (_signalEvent != null) _signalEvent.Set(); } catch {}
+            try { if (_waveEvent != null) _waveEvent.Set(); } catch {}
+            try { if (_workerThread != null && _workerThread.IsAlive) _workerThread.Join(1000); } catch {}
+            lock (_lock) { _incoming.Clear(); }
+            CloseWaveOut();
         }
     }
 

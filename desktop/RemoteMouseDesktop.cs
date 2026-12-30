@@ -400,6 +400,37 @@ namespace RemoteMouseDesktop {
             }
         }
 
+        private string FindNodeExe() {
+            string pf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
+            if (File.Exists(pf)) return pf;
+            return "node";
+        }
+
+        private void EnsureControllerExe() {
+            string exePath = Path.Combine(_projectDir, "bin", "controller.exe");
+            string csPath = Path.Combine(_projectDir, "bin", "controller.cs");
+            if (!File.Exists(exePath) && File.Exists(csPath)) {
+                try {
+                    string fwDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319");
+                    string csc = Path.Combine(fwDir, "csc.exe");
+                    if (File.Exists(csc)) {
+                        string args = string.Format(
+                            "/nologo /optimize /r:\"{0}\\WPF\\UIAutomationClient.dll\" /r:\"{0}\\WPF\\UIAutomationTypes.dll\" /r:\"{0}\\WPF\\WindowsBase.dll\" /out:\"{1}\" \"{2}\"",
+                            fwDir, exePath, csPath
+                        );
+                        ProcessStartInfo psi = new ProcessStartInfo(csc, args) {
+                            WorkingDirectory = _projectDir,
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        };
+                        using (Process p = Process.Start(psi)) {
+                            p.WaitForExit(10000);
+                        }
+                    }
+                } catch {}
+            }
+        }
+
         private void StartServer() {
             if (!File.Exists(Path.Combine(_projectDir, "server.js"))) {
                 MessageBox.Show("server.js not found in: " + _projectDir, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -410,7 +441,9 @@ namespace RemoteMouseDesktop {
 
             ThreadPool.QueueUserWorkItem(_ => {
                 try {
-                    ProcessStartInfo psi = new ProcessStartInfo("node", "server.js") {
+                    EnsureControllerExe();
+                    string nodeExe = FindNodeExe();
+                    ProcessStartInfo psi = new ProcessStartInfo(nodeExe, "server.js") {
                         WorkingDirectory = _projectDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
@@ -436,15 +469,14 @@ namespace RemoteMouseDesktop {
             } catch {}
             _serverProc = null;
 
-            // Stop any running server.js or controller.exe
+            // Stop any running server.js (node.exe only) or controller.exe
             ThreadPool.QueueUserWorkItem(_ => {
                 try {
                     foreach (var p in Process.GetProcessesByName("controller")) {
                         try { p.Kill(); } catch {}
                     }
-                    // Also stop node processes running server.js via wmic/powershell
                     ProcessStartInfo psi = new ProcessStartInfo("powershell",
-                        "-NoProfile -Command \"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*server.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\"") {
+                        "-NoProfile -Command \"Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*server.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\"") {
                         UseShellExecute = false,
                         CreateNoWindow = true
                     };

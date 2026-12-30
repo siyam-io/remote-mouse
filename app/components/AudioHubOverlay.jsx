@@ -55,6 +55,9 @@ export function AudioHubOverlay({
   const micSourceRef = useRef(null);
   const micProcessorRef = useRef(null);
   const micGainRef = useRef(1.4);
+  const micWantActiveRef = useRef(false);
+  const micKeepAliveRef = useRef(null);
+  const startSendAudioRef = useRef(null);
 
   useEffect(() => {
     micGainRef.current = micGain;
@@ -99,7 +102,7 @@ export function AudioHubOverlay({
     return result;
   }, []);
 
-  const stopSendAudio = useCallback(() => {
+  const cleanupMicResources = useCallback(() => {
     if (micProcessorRef.current) {
       try { micProcessorRef.current.disconnect(); } catch (_) {}
       micProcessorRef.current = null;
@@ -109,18 +112,31 @@ export function AudioHubOverlay({
       micSourceRef.current = null;
     }
     if (micAudioCtxRef.current) {
+      try { micAudioCtxRef.current.onstatechange = null; } catch (_) {}
       try { micAudioCtxRef.current.close(); } catch (_) {}
       micAudioCtxRef.current = null;
     }
     if (micMediaStreamRef.current) {
       try {
-        micMediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        micMediaStreamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
       } catch (_) {}
       micMediaStreamRef.current = null;
     }
+  }, []);
+
+  const stopSendAudio = useCallback(() => {
+    micWantActiveRef.current = false;
+    if (micKeepAliveRef.current) {
+      clearInterval(micKeepAliveRef.current);
+      micKeepAliveRef.current = null;
+    }
+    cleanupMicResources();
     setIsSendingAudio(false);
     setVuLevel(0);
-  }, [setIsSendingAudio]);
+  }, [cleanupMicResources, setIsSendingAudio]);
 
   const startSendAudio = useCallback(async () => {
     try {
@@ -128,6 +144,9 @@ export function AudioHubOverlay({
         alert('Microphone streaming requires an HTTPS connection on mobile devices. Please access via port 3443.');
         return;
       }
+
+      micWantActiveRef.current = true;
+      cleanupMicResources();
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -140,9 +159,27 @@ export function AudioHubOverlay({
       });
 
       micMediaStreamRef.current = stream;
+      stream.getTracks().forEach((track) => {
+        track.onended = () => {
+          if (micWantActiveRef.current && startSendAudioRef.current) {
+            setTimeout(() => {
+              if (micWantActiveRef.current) startSendAudioRef.current();
+            }, 600);
+          }
+        };
+      });
+
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const audioCtx = new AudioCtx({ sampleRate: 16000 });
       micAudioCtxRef.current = audioCtx;
+      if (audioCtx.state === 'suspended') {
+        try { await audioCtx.resume(); } catch (_) {}
+      }
+      audioCtx.onstatechange = () => {
+        if (micWantActiveRef.current && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      };
 
       const source = audioCtx.createMediaStreamSource(stream);
       micSourceRef.current = source;
@@ -164,6 +201,7 @@ export function AudioHubOverlay({
       const actualSampleRate = audioCtx.sampleRate || 16000;
 
       processor.onaudioprocess = (e) => {
+        if (!micWantActiveRef.current) return;
         const inputData = e.inputBuffer.getChannelData(0);
         try {
           const outputData = e.outputBuffer.getChannelData(0);
@@ -187,6 +225,23 @@ export function AudioHubOverlay({
       vocalPresence.connect(processor);
       processor.connect(audioCtx.destination);
 
+      // Periodic keep-alive to prevent mobile browser from silently suspending AudioContext or ending track
+      if (micKeepAliveRef.current) clearInterval(micKeepAliveRef.current);
+      micKeepAliveRef.current = setInterval(() => {
+        if (!micWantActiveRef.current) return;
+        const ctx = micAudioCtxRef.current;
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        const s = micMediaStreamRef.current;
+        if (s) {
+          const tracks = s.getAudioTracks();
+          if (tracks.length === 0 || tracks.every((t) => t.readyState === 'ended')) {
+            if (startSendAudioRef.current) startSendAudioRef.current();
+          }
+        }
+      }, 3000);
+
       setIsSendingAudio(true);
       if (onHaptic) onHaptic(30);
     } catch (err) {
@@ -194,7 +249,11 @@ export function AudioHubOverlay({
       alert('Microphone error: ' + (err.message || 'Permission denied'));
       stopSendAudio();
     }
-  }, [downsampleTo16k, sendRaw, onHaptic, stopSendAudio, setIsSendingAudio]);
+  }, [cleanupMicResources, downsampleTo16k, sendRaw, onHaptic, stopSendAudio, setIsSendingAudio]);
+
+  useEffect(() => {
+    startSendAudioRef.current = startSendAudio;
+  }, [startSendAudio]);
 
   const toggleSendAudio = () => {
     if (isSendingAudio) {
